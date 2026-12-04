@@ -100,7 +100,11 @@ param(
     [object]$Switches = @{},
     # The title's own ray tracing (DARNER_BVH_BUILDER=1/0); default: as
     # `play` has it (off, unless the F1 menu's file or -Switches turns it on).
-    [ValidateSet('default', 'on', 'off')][string]$RayTracing = 'default',
+    [ValidateSet('default', 'on', 'off', 'hardware', 'software')][string]$RayTracing = 'default',
+    # Use the Series S profile with 1440p output.
+    [switch]$SeriesS,
+    [string]$DarnerBinary,
+    [ValidateSet('auto', 'dlss')][string]$FrameGenType,
     # DLSS in place of the title's upscaling (`play --dlss`); off or quality
     # for the baseline. Needs NVIDIA's files (`darner get-dlss`) unless off.
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'quality',
@@ -155,7 +159,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$darner = Join-Path $root 'target\diag\darner.exe'
+$darner = if ($DarnerBinary) { (Get-Item -LiteralPath $DarnerBinary).FullName } else { Join-Path $root 'target\diag\darner.exe' }
+if ($Build -and $DarnerBinary) { throw '-Build builds the default binary. Pass -Build or -DarnerBinary.' }
 $invariant = [Globalization.CultureInfo]::InvariantCulture
 if ($Switches -isnot [hashtable]) {
     $table = @{}
@@ -194,6 +199,10 @@ $lineRe = [regex]('^(?<ts>\S+Z)\s+INFO darner_gpu::host: (?<fps>[\d.]+) fps, (?<
     '(?<gpu>[\d.]+) on the GPU; (?<back>[\d.]+) copying back [\d.]+ MB\), (?<draws>\d+) draws/frame, ' +
     'dropped (?<dropped>\d+) (?:without a host pipeline|draws or dispatches) \((?<making>\d+) being made\)')
 $worldDraws = 500
+# The DXGI line is process-scoped. The nvidia-smi load sample is card-wide.
+$memoryRe = [regex]"^(?<ts>\S+Z)\s+INFO darner_gpu::host: memory now: committed (?<private>\d+) MB, the card's own (?<local>\d+) MB in use of a budget of (?<budget>\d+) MB, the PC's shared with the card (?<shared>\d+) MB"
+$textureRe = [regex]'^(?<ts>\S+Z)\s+INFO darner_gpu::pool: texture park .*?slots held (?<held>\d+).*?waiting to grow now (?<waiting>\d+)'
+$deviceRe = [regex]'(?i)\sERROR darner_gpu::host: device removed: .*?\((?<code>0x[0-9a-f]{8})\)'
 # The frame log's line of every frame's length (diagnostics builds).
 # (host.rs `FrameTimes::line`: every 5 s, lengths in tenths of a millisecond.)
 $timesRe = [regex]'^(?<ts>\S+Z)\s+INFO darner_gpu::framelog: frame times: .*?; each \(0\.1 ms\): (?<each>[\d ]+)'
@@ -238,6 +247,19 @@ function Show-Compare([string[]]$dirs) {
     'p99 frame time: the 99th percentile of every frame''s time in the window (frame log); 1 % low fps = 1000 / p99 ms.'
     'GPU busy % and VRAM: window means of nvidia-smi samples (a busy share says nothing about the limit by itself).'
     ''
+    if (@($runs | Where-Object { $_.memory_pressure -or $_.device_errors }).Count) {
+        '| Run | p95 ms | Hitches/min | DXGI local peak MB | Samples over budget | Shared peak MB | Held texture slots | Device removal |'
+        '|---|---|---|---|---|---|---|---|'
+        foreach ($r in $runs) {
+            $m = $r.memory_pressure
+            $over = if ($m) { '{0}/{1}' -f $m.samples_over, $m.samples } else { '-' }
+            $device = if ($r.device_errors) { $r.device_errors -join ', ' } else { '-' }
+            '| {0} | {1} | {2} | {3} | {4} | {5} | {6} | {7} |' -f $r.label, (Format-Number $r.p95_ms),
+                (Format-Number $r.smoothness.hitches_per_min), (Format-Number $m.local_peak_mb), $over,
+                (Format-Number $m.shared_peak_mb), (Format-Number $r.texture_pressure.slots_held), $device
+        }
+        ''
+    }
     # The same runs band by band: fps of the median frame line in each.
     $bandHeads = ($bands | ForEach-Object { Format-Band $_ }) -join ' | '
     ('| run | ' + $bandHeads + ' |')
@@ -357,6 +379,9 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $times = New-Object System.Collections.Generic.List[object]
     $dlssLines = New-Object System.Collections.Generic.List[object]
     $fgLines = New-Object System.Collections.Generic.List[object]
+    $memoryLines = New-Object System.Collections.Generic.List[object]
+    $textureLines = New-Object System.Collections.Generic.List[object]
+    $deviceErrors = @{}
     $smoothLines = New-Object System.Collections.Generic.List[object]
     $flickerLines = New-Object System.Collections.Generic.List[object]
     $first = $null
@@ -398,6 +423,32 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
             })
             continue
         }
+        $memory = $memoryRe.Match($line)
+        if ($memory.Success -and [long]$memory.Groups['budget'].Value -gt 0) {
+            $memoryLines.Add([pscustomobject]@{
+                at      = [datetime]::Parse($memory.Groups['ts'].Value, $invariant).ToUniversalTime()
+                private = [long]$memory.Groups['private'].Value
+                local   = [long]$memory.Groups['local'].Value
+                budget  = [long]$memory.Groups['budget'].Value
+                shared  = [long]$memory.Groups['shared'].Value
+                excess  = [math]::Max(0, [long]$memory.Groups['local'].Value - [long]$memory.Groups['budget'].Value)
+            })
+            continue
+        }
+        $texture = $textureRe.Match($line)
+        if ($texture.Success) {
+            $textureLines.Add([pscustomobject]@{
+                at      = [datetime]::Parse($texture.Groups['ts'].Value, $invariant).ToUniversalTime()
+                held    = [long]$texture.Groups['held'].Value
+                waiting = [long]$texture.Groups['waiting'].Value
+            })
+            continue
+        }
+        $device = $deviceRe.Match($line)
+        if ($device.Success) {
+            $code = $device.Groups['code'].Value
+            $deviceErrors['0x' + $code.Substring(2).ToUpperInvariant()] = $true
+        }
         $s = $smoothRe.Match($line)
         if ($s.Success) {
             $smoothLines.Add([pscustomobject]@{
@@ -431,6 +482,8 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $window = @()
     $dlssWin = @()
     $fgWin = @()
+    $memoryWin = @()
+    $textureWin = @()
     $smoothWin = @()
     $flickerWin = @()
     $frameTimes = [double[]]@()
@@ -444,6 +497,8 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         $frameTimes = [double[]]@($times | Where-Object { $_.at -ge $from -and $_.at -le $to } | ForEach-Object { $_.each })
         $dlssWin = @($dlssLines | Where-Object { $_.at -ge $from -and $_.at -le $to })
         $fgWin = @($fgLines | Where-Object { $_.at -ge $from -and $_.at -le $to })
+        $memoryWin = @($memoryLines | Where-Object { $_.at -ge $from -and $_.at -le $to })
+        $textureWin = @($textureLines | Where-Object { $_.at -ge $from -and $_.at -le $to })
         $smoothWin = @($smoothLines | Where-Object { $_.at -ge $from -and $_.at -le $to })
         $flickerWin = @($flickerLines | Where-Object { $_.at -ge $from -and $_.at -le $to })
         $samplesPath = Join-Path $dir 'samples.csv'
@@ -497,6 +552,7 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         $median[$k] = Get-Median $values
         $mean[$k] = if ($values.Count) { ($values | Measure-Object -Average).Average } else { $null }
     }
+    $p95 = Get-Percentile $frameTimes 0.95
     $p99 = Get-Percentile $frameTimes 0.99
     $p999 = Get-Percentile $frameTimes 0.999
     # What DLSS and frame generation did in the window: upscalings per frame (about 1 with DLSS on) and
@@ -505,6 +561,28 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $fgOn = ($fgWin | Measure-Object -Property on -Sum).Sum
     $fgOff = ($fgWin | Measure-Object -Property off -Sum).Sum
     $fgShown = ($fgWin | Measure-Object -Property shown -Sum).Sum
+    # The shown count includes an original frame for each active FG present.
+    $fgGenerated = if ($fgWin.Count) {
+        ($fgWin | ForEach-Object { [math]::Max(0, $_.shown - $_.on) } | Measure-Object -Sum).Sum
+    }
+    $memoryPressure = if ($memoryWin.Count) {
+        [ordered]@{
+            samples         = $memoryWin.Count
+            samples_over    = @($memoryWin | Where-Object { $_.excess -gt 0 }).Count
+            peak_over_mb    = ($memoryWin | Measure-Object -Property excess -Maximum).Maximum
+            local_peak_mb   = ($memoryWin | Measure-Object -Property local -Maximum).Maximum
+            budget_min_mb   = ($memoryWin | Measure-Object -Property budget -Minimum).Minimum
+            shared_peak_mb  = ($memoryWin | Measure-Object -Property shared -Maximum).Maximum
+            private_peak_mb = ($memoryWin | Measure-Object -Property private -Maximum).Maximum
+        }
+    }
+    $texturePressure = if ($textureWin.Count) {
+        [ordered]@{
+            samples              = $textureWin.Count
+            slots_held           = ($textureWin | Measure-Object -Property held -Sum).Sum
+            waiting_to_grow_peak = ($textureWin | Measure-Object -Property waiting -Maximum).Maximum
+        }
+    }
     # Pauses, hitches and their variability (smoothness lines), flicker (flicker lines, with -Flicker).
     $smooth = $null
     if ($smoothWin.Count) {
@@ -587,6 +665,7 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         label           = $facts.label
         switches        = $facts.switches
         commit          = $facts.commit
+        binary_sha256   = $facts.binary_sha256
         config          = $facts.config
         effective       = $facts.effective
         gpu             = $facts.gpu
@@ -599,12 +678,16 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         median          = $median
         mean            = $mean
         frames          = $frameTimes.Count
+        p95_ms          = $p95
         p99_ms          = $p99
         low1_fps        = if ($p99) { [math]::Round(1000 / $p99, 1) } else { $null }
         p999_ms         = $p999
         low01_fps       = if ($p999) { [math]::Round(1000 / $p999, 1) } else { $null }
         dlss_upscalings_per_frame = $dlssUp
-        framegen        = [ordered]@{ presents_on = $fgOn; presents_off = $fgOff; frames_shown = $fgShown }
+        framegen         = [ordered]@{ presents_on = $fgOn; presents_off = $fgOff; frames_shown = $fgShown; generated_frames = $fgGenerated }
+        texture_pressure = $texturePressure
+        memory_pressure  = $memoryPressure
+        device_errors    = @($deviceErrors.Keys | Sort-Object)
         smoothness      = $smooth
         flicker         = $flicker
         bands           = @($bandRows)
@@ -640,16 +723,28 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $md.Add('| mean | ' + (($metrics | ForEach-Object { Format-Number $mean[$_.key] }) -join ' | ') + ' |')
     $md.Add('')
     if ($frameTimes.Count) {
+        $md.Add('- p95 frame time: ' + (Format-Number $p95) + ' ms')
         $md.Add('- p99 frame time: ' + (Format-Number $p99) + ' ms (1 % low ' + (Format-Number $summary.low1_fps) +
             ' fps; 99th percentile of ' + $frameTimes.Count + ' frame times); p99.9 ' + (Format-Number $p999) +
             ' ms (0.1 % low ' + (Format-Number $summary.low01_fps) + ' fps)')
-        if ($fgWin.Count) {
-            $md.Add('- DLSS upscalings per frame (median) ' + (Format-Number $dlssUp) + '; frame generation: ' +
-                (Format-Number $fgOn) + ' presents on, ' + (Format-Number $fgOff) + ' off, ' + (Format-Number $fgShown) + ' frames shown by it')
-        }
     } else {
-        $md.Add('- p99 frame time: - (no frame times in the log; the frame log is on by default in diagnostics builds)')
+        $md.Add('- p95/p99 frame times unavailable (diagnostics frame times missing)')
     }
+    if ($fgWin.Count) {
+        $md.Add('- DLSS upscalings per frame (median) ' + (Format-Number $dlssUp) + ', frame generation: ' +
+            (Format-Number $fgOn) + ' presents on, ' + (Format-Number $fgOff) + ' off, ' +
+            (Format-Number $fgShown) + ' frames shown including ' + (Format-Number $fgGenerated) + ' generated')
+    }
+    if ($memoryPressure) {
+        $md.Add(('- DXGI: local peak {0} MB, smallest budget {1} MB, {2}/{3} samples over budget (max {4} MB), shared peak {5} MB' -f
+            $memoryPressure.local_peak_mb, $memoryPressure.budget_min_mb, $memoryPressure.samples_over,
+            $memoryPressure.samples, $memoryPressure.peak_over_mb, $memoryPressure.shared_peak_mb))
+    }
+    if ($texturePressure) {
+        $md.Add(('- texture streaming: {0} slots held, {1} waiting to grow at peak' -f
+            $texturePressure.slots_held, $texturePressure.waiting_to_grow_peak))
+    }
+    if ($deviceErrors.Count) { $md.Add('- D3D12 device removal: ' + ($summary.device_errors -join ', ')) }
     if ($smooth) {
         $md.Add('- smoothness: ' + (Format-Number $smooth.pauses_per_min) + ' pauses (gaps over 150 ms) a minute, ' +
             (Format-Number $smooth.hitches_per_min) + ' hitches (over 50 ms and twice the median) a minute, longest gap ' +
@@ -715,6 +810,7 @@ if ($From) {
     $facts = @{
         label = $old.label; switches = $switchTable; commit = $old.commit; gpu = $old.gpu; driver = $old.driver
         exit = $old.exit; peak_private_gb = $old.peak_private_gb; config = $old.config; effective = $old.effective
+        binary_sha256 = $old.binary_sha256
     }
     if (-not (Write-Summary $From $facts)) { exit 1 }
     return
@@ -790,7 +886,13 @@ $playSet = [ordered]@{
     DARNER_CAPTURE       = $frames
     DARNER_PIPELINE_BOOK = $(if ($PipelineBook -eq 'on') { '1' } else { '0' })
 }
-if ($RayTracing -ne 'default') { $playSet['DARNER_BVH_BUILDER'] = $(if ($RayTracing -eq 'on') { '1' } else { '0' }) }
+switch ($RayTracing) {
+    'on'       { $playSet['DARNER_BVH_BUILDER'] = '1' }
+    'off'      { $playSet['DARNER_BVH_BUILDER'] = '0'; $playSet['DARNER_HW_RT'] = '0' }
+    'hardware' { $playSet['DARNER_BVH_BUILDER'] = '0'; $playSet['DARNER_HW_RT'] = '1' }
+    'software' { $playSet['DARNER_BVH_BUILDER'] = '1'; $playSet['DARNER_HW_RT'] = '0'; $playSet['DARNER_RT_HARDWARE'] = '0' }
+}
+if ($SeriesS) { $playSet['DARNER_NATIVE_1440P'] = '1' }
 if ($FrameGen -eq 'off') {
     # (Over what the F1 menu's file may hold; the file itself is checked below.)
     $playSet['DARNER_FRAMEGEN'] = '0'
@@ -815,7 +917,9 @@ if ($Route) {
     $routeHash = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($playSet['DARNER_KEYS'])) | Select-Object -First 8 | ForEach-Object { $_.ToString('x2') })
 }
 foreach ($k in $Switches.Keys) { $playSet[$k] = [string]$Switches[$k] }
-$playArgs = @('play', "`"$Exe`"", '--dlss', $Dlss)
+$playArgs = @('play', "`"$Exe`"", '--res', '1440', '--dlss', $Dlss)
+if ($SeriesS) { $playArgs += '--series-s' }
+if ($FrameGenType) { $playArgs += @('--fg-type', $FrameGenType) }
 if ($FrameGen -eq 'off') { $playArgs += '--no-framegen-ready' }
 elseif ($FrameGen -ne 'ready') { $playArgs += @('--framegen', $FrameGen) }
 foreach ($k in $playSet.Keys) { $playArgs += @('--set', "`"$k=$($playSet[$k])`"") }
@@ -823,6 +927,8 @@ $config = [ordered]@{
     ray_tracing      = $RayTracing
     dlss             = $Dlss
     frame_generation = $FrameGen
+    frame_generation_type = $FrameGenType
+    console_profile = $(if ($SeriesS) { 'series-s' } else { 'series-x' })
     pipeline_book    = $PipelineBook
     flicker_detect   = $(if ($Flicker) { 'on' } else { 'off' })
     route            = $(if (-not $Route) { $null } elseif (Test-Path -LiteralPath $Route -PathType Leaf) { "$(Split-Path -Leaf $Route) ($routeHash)" } else { "inline ($routeHash)" })
@@ -843,8 +949,10 @@ if (Test-Path -LiteralPath $menuFile) {
     $wantFg = if ($FrameGen -match '^[2-6]$') { $FrameGen } else { '0' }
     $clash = New-Object System.Collections.Generic.List[string]
     $expect = @{
-        DARNER_MENU_CONSOLE = 'series-x'; DARNER_MENU_RES = '1440'; DARNER_MENU_DLSS = $Dlss; DARNER_MENU_FPS = '1000'
+        DARNER_MENU_CONSOLE = $config.console_profile; DARNER_MENU_RES = '1440'; DARNER_MENU_DLSS = $Dlss; DARNER_MENU_FPS = '1000'
     }
+    if ($FrameGenType) { $expect['DARNER_MENU_FG_TYPE'] = $FrameGenType }
+    if ($SeriesS -and $saved['DARNER_MENU_S_OUT'] -eq '4k') { $clash.Add('the saved Series S output is 4K') }
     foreach ($k in $expect.Keys) {
         if ($saved.ContainsKey($k) -and $saved[$k] -ne $expect[$k]) { $clash.Add("$k=$($saved[$k]) (the run wants $($expect[$k]))") }
     }
@@ -1174,17 +1282,23 @@ if ($effective.Count -eq 0) {
 } else {
     $bvh = $effective['DARNER_BVH_BUILDER']
     if ($RayTracing -eq 'on' -and $bvh -ne '1') { $menuNotes.Add("ray tracing was asked on but play's DARNER_BVH_BUILDER is '$bvh'") }
-    if ($RayTracing -eq 'off' -and $bvh -eq '1') { $menuNotes.Add("ray tracing was asked off but play's DARNER_BVH_BUILDER is 1") }
+    $hw = $effective['DARNER_HW_RT']
+    if ($RayTracing -eq 'off' -and ($bvh -eq '1' -or $hw -eq '1')) { $menuNotes.Add('ray tracing was asked off but play started with it on') }
+    if ($RayTracing -eq 'hardware' -and $hw -ne '1') { $menuNotes.Add('hardware ray tracing was requested but not enabled in the header') }
+    if ($RayTracing -eq 'software' -and ($bvh -ne '1' -or $hw -eq '1')) { $menuNotes.Add('software ray tracing was requested but not enabled in the header') }
 }
 $cards = @(Get-CimInstance Win32_VideoController)
 # `-dirty`: the build may hold changes that are not in the commit. No git (or
 # an error on stderr, which 'Stop' turns into a throw) leaves it empty.
 $commit = $null
-try { $commit = git -C $root describe --always --dirty 2>$null } catch { }
+if (-not $DarnerBinary) {
+    try { $commit = git -C $root describe --always --dirty 2>$null } catch { }
+}
 $facts = @{
     label           = $Label
     switches        = $Switches
     commit          = $commit
+    binary_sha256   = (Get-FileHash -LiteralPath $darner -Algorithm SHA256).Hash
     gpu             = ($cards | Select-Object -ExpandProperty Name) -join '; '
     driver          = ($cards | Select-Object -ExpandProperty DriverVersion) -join '; '
     exit            = $exit
