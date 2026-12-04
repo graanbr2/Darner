@@ -36,6 +36,8 @@ $cases = @(
 )
 if ($IncludeHardwareRT) {
     $cases += @{ Name = 'hardware-rt-s'; Build = 'candidate'; SeriesS = $true; Quality = 'medium'; Pool = 'auto'; Adaptive = '1'; FG = 'off'; RT = 'hardware' }
+    $cases += @{ Name = 'release-rt-x-2x'; Build = 'release'; SeriesS = $false; Quality = 'high'; Pool = 'auto'; Adaptive = '0'; FG = '2'; RT = 'hardware' }
+    $cases += @{ Name = 'candidate-rt-x-2x'; Build = 'candidate'; SeriesS = $false; Quality = 'high'; Pool = 'auto'; Adaptive = '0'; FG = '2'; RT = 'hardware' }
 }
 if ($Case) {
     $Case = @($Case -split ',' | ForEach-Object { $_.Trim() })
