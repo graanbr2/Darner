@@ -969,7 +969,7 @@ const ULTRA: &str = "DARNER_MENU_ULTRA";
 /// F1's PRESETS row (the menu sets the rows of each); `ultra` is ULTRA PERFORMANCE, which
 /// also overrides here. Not saved, an older file's `DARNER_MENU_ULTRA=1` is that preset.
 const PRESET: &str = "DARNER_MENU_PRESET";
-const PRESETS: [&str; 7] = ["custom", "ultra", "low", "medium", "high", "veryhigh", "max"];
+const PRESETS: [&str; 8] = ["custom", "ultra", "low", "medium", "rtx12gb", "high", "veryhigh", "max"];
 /// F1's RAY TRACING row: `off`, `software` (`DARNER_BVH_BUILDER=1`) or `hardware`
 /// (`DARNER_HW_RT=1`; the two never run together, crate `darner-gpu`, hwrt.rs). Not saved,
 /// those two lines of an older file stand.

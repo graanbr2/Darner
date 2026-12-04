@@ -175,6 +175,7 @@ const ABOUT_FRAMEGEN_RESTART: [&str; 3] = [
     "menu.help.framegen_restart.3",
 ];
 const FRAMEGEN: &str = "DARNER_MENU_FRAMEGEN";
+const FG_TYPE: &str = "DARNER_MENU_FG_TYPE";
 const REFLEX: &str = "DARNER_REFLEX";
 const ABOUT_REFLEX_RESTART: [&str; 3] = [
     "menu.help.reflex_restart.1",
@@ -475,8 +476,11 @@ const PRESET_ROWS: &[&str] = &[
     "DARNER_MENU_CONSOLE",
     X_RES,
     S_RES,
+    S_OUT,
     DLSS,
     RT,
+    FRAMEGEN,
+    FG_TYPE,
     "DARNER_AMBIENT",
     "DARNER_AMBIENT_SPECULAR",
     "DARNER_AMBIENT_AIR",
@@ -494,6 +498,8 @@ const PRESETS: &[(&str, &[(&str, &str)])] = &[
         ("DARNER_AMBIENT", "0.8"), ("DARNER_AMBIENT_SPECULAR", "1"), ("DARNER_AMBIENT_AIR", "1"), ("DARNER_PAINTED_EVERY", ""), ("DARNER_TEXTURE_QUALITY", "half")]),
     ("medium", &[("DARNER_MENU_CONSOLE", "series-s"), (S_RES, "720"), (X_RES, "1080to1440"), (DLSS, "quality"), (RT, "off"),
         ("DARNER_AMBIENT", "0.8"), ("DARNER_AMBIENT_SPECULAR", "1"), ("DARNER_AMBIENT_AIR", "1"), ("DARNER_PAINTED_EVERY", ""), ("DARNER_TEXTURE_QUALITY", "half")]),
+    ("rtx12gb", &[(CONSOLE, "series-s"), (S_RES, "720"), (S_OUT, "1440"), (X_RES, "1440"), (DLSS, "quality"), (RT, "off"), (FRAMEGEN, "0"), (FG_TYPE, "dlss"),
+        ("DARNER_AMBIENT", "0.8"), ("DARNER_AMBIENT_SPECULAR", "1"), ("DARNER_AMBIENT_AIR", "1"), ("DARNER_PAINTED_EVERY", ""), ("DARNER_TEXTURE_QUALITY", "medium")]),
     ("high", &[("DARNER_MENU_CONSOLE", "series-x"), (X_RES, "1080to1440"), (S_RES, "720"), (DLSS, "quality"), (RT, "off"),
         ("DARNER_AMBIENT", "0.8"), ("DARNER_AMBIENT_SPECULAR", "1"), ("DARNER_AMBIENT_AIR", "1"), ("DARNER_PAINTED_EVERY", ""), ("DARNER_TEXTURE_QUALITY", "medium")]),
     ("veryhigh", &[("DARNER_MENU_CONSOLE", "series-x"), (X_RES, "1440"), (S_RES, "720"), (DLSS, "dlaa"), (RT, "software"),
@@ -507,7 +513,7 @@ const PRESETS: &[(&str, &[(&str, &str)])] = &[
 const ITEMS: &[Item] = &[
     // At the very top: a preset sets the rows it names (`PRESETS`); a row changed by hand
     // after that makes it CUSTOM.
-    Item { var: PRESET, label: "menu.setting.presets", values: &[("custom", "menu.option.presets.custom"), ("ultra", "menu.option.presets.ultra"), ("low", "menu.option.presets.low"), ("medium", "menu.option.presets.medium"), ("high", "menu.option.presets.high"), ("veryhigh", "menu.option.presets.veryhigh"), ("max", "menu.option.presets.max")], live: false },
+    Item { var: PRESET, label: "menu.setting.presets", values: &[("custom", "menu.option.presets.custom"), ("ultra", "menu.option.presets.ultra"), ("low", "menu.option.presets.low"), ("medium", "menu.option.presets.medium"), ("rtx12gb", "menu.option.presets.rtx12gb"), ("high", "menu.option.presets.high"), ("veryhigh", "menu.option.presets.veryhigh"), ("max", "menu.option.presets.max")], live: false },
     // Which rows are shown under it (`page_of`).
     Item { var: PAGE, label: "menu.setting.page", values: &[("picture", "menu.page.picture"), ("lighting", "menu.page.lighting"), ("memory", "menu.page.memory"), ("framegen", "menu.page.framegen"), ("display", "menu.page.display"), ("stats", "menu.page.stats"), ("controls", "menu.page.controls"), ("tools", "menu.page.tools"), ("advanced", "menu.page.advanced")], live: false },
     // The size the game draws at: the Series X sizes, or in their place the Series S ones.
@@ -522,7 +528,7 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_MENU_DLSS", label: "menu.setting.dlss", values: &[("quality", "menu.option.dlss.quality"), ("balanced", "menu.option.dlss.balanced"), ("performance", "menu.option.dlss.performance"), ("ultraperformance", "menu.option.dlss.ultraperformance"), ("dlaa", "menu.option.dlss.dlaa"), ("off", "menu.value.off")], live: false },
     Item { var: "DARNER_MENU_FRAMEGEN", label: "menu.setting.frame_generation", values: &[("0", "menu.value.off"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "menu.option.frame_generation.6")], live: false },
     // DLSS Frame Generation where it runs (RTX 40 and later), else AMD's FSR 3 (2X only).
-    Item { var: "DARNER_MENU_FG_TYPE", label: "menu.setting.frame_generation_type", values: &[("auto", "menu.value.auto"), ("dlss", "DLSS"), ("fsr", "menu.option.frame_generation_type.fsr"), ("fsr4", "menu.option.frame_generation_type.fsr4")], live: false },
+    Item { var: FG_TYPE, label: "menu.setting.frame_generation_type", values: &[("auto", "menu.value.auto"), ("dlss", "DLSS"), ("fsr", "menu.option.frame_generation_type.fsr"), ("fsr4", "menu.option.frame_generation_type.fsr4")], live: false },
     // Frame generation paused while the title works a Bink movie. In the world it does that
     // about every frame, so ON leaves frame generation off for the whole game (streamline.rs).
     Item { var: "DARNER_MOVIE_GATE", label: "menu.setting.frame_generation_movie_gate", values: UNSET_ON, live: false },
@@ -2910,7 +2916,11 @@ impl Menu {
             S_OUT_4K_NOTE.clone_into(&mut self.note);
         }
         self.match_series_s(item.var);
-        if PRESET_ROWS.contains(&item.var)
+        let changes_preset = match item.var {
+            S_OUT | FRAMEGEN | FG_TYPE => self.value(PRESET) == "rtx12gb",
+            _ => PRESET_ROWS.contains(&item.var),
+        };
+        if changes_preset
             && let Some(p) = ITEMS.iter().position(|i| i.var == PRESET)
         {
             "custom".clone_into(&mut self.values[p]);
@@ -5080,6 +5090,22 @@ mod tests {
     }
 
     #[test]
+    fn rtx12gb_preset_starts_at_1440p_without_ray_tracing_or_frame_generation() {
+        let mut menu = blank_menu();
+        let at = |var: &str| ITEMS.iter().position(|i| i.var == var).unwrap();
+        menu.preset_pick = Some("rtx12gb".to_owned());
+        assert!(menu.apply_picked_preset());
+        for (row, expected) in [
+            (CONSOLE, "series-s"), (S_OUT, "1440"), (DLSS, "quality"), (RT, "off"),
+            (FRAMEGEN, "0"), (FG_TYPE, "dlss"), ("DARNER_TEXTURE_QUALITY", "medium"),
+        ] {
+            assert_eq!(menu.value(row), expected, "{row}");
+        }
+        menu.change(at(FRAMEGEN), 1);
+        assert_eq!(menu.value(PRESET), "custom");
+    }
+
+    #[test]
     fn a_preset_sets_its_rows_and_a_row_changed_after_makes_it_custom() {
         let mut menu = blank_menu();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
@@ -5106,7 +5132,7 @@ mod tests {
         // back on the applied one: nothing left to apply
         menu.change(preset, 1);
         assert_eq!((menu.preset_pick.as_deref(), menu.values[preset].as_str()), (None, "ultra"));
-        menu.change(preset, 5);
+        menu.change(preset, 6);
         assert_eq!(menu.preset_pick.as_deref(), Some("max"));
         menu.change(preset, 1);
         assert_eq!((menu.preset_pick.as_deref(), menu.values[x].as_str() == "4k"), (Some("max"), false));

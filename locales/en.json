@@ -339,6 +339,7 @@
     "menu.option.presets.low": "LOW",
     "menu.option.presets.max": "MAX (HIGHEST QUALITY)",
     "menu.option.presets.medium": "MEDIUM",
+    "menu.option.presets.rtx12gb": "RTX 12 GB (1440P)",
     "menu.option.presets.ultra": "ULTRA PERFORMANCE",
     "menu.option.presets.veryhigh": "VERY HIGH",
     "menu.option.ray_tracing.hardware": "HARDWARE",

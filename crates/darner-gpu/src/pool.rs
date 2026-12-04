@@ -25,6 +25,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
+mod pressure;
+
 /// Bytes of a block; pieces of more than half of one are not pooled (with
 /// blocks made ahead, [`ahead`]: of more than one).
 const BLOCK: u64 = 64 << 20;
@@ -1094,6 +1096,22 @@ const PARK_LESS_BIG: u64 = 13 << 30;
 /// What frame generation takes of the card for itself, at most (1.5 to 2 GB).
 const FRAMEGEN_ROOM: u64 = 2 << 30;
 
+const ADAPTIVE_CARD_FREE: u64 = 512 << 20;
+const ADAPTIVE_HOST_FREE: u64 = 2 << 30;
+
+fn adaptive_park() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("DARNER_TEX_PARK_ADAPTIVE"))
+}
+
+fn park_growth_allowed(gate: &'static Mutex<pressure::GrowthGate>, free: Option<u64>, stop: u64, resume: u64, pool: &str) -> bool {
+    let (allowed, changed) = lock(gate).update(free, stop, resume, now());
+    if changed {
+        tracing::info!(pool, allowed, free_mb = free.unwrap_or(0) >> 20, "adaptive texture park: block growth changed");
+    }
+    allowed
+}
+
 /// The park's `target` (a share of `budget`) less `less`, the room for what comes onto the
 /// card after the world loads ([`park_card_target`]). The share leaves room for frame
 /// generation, and `less` was measured on 12 GB cards; on bigger ones the two counted the
@@ -1233,7 +1251,16 @@ pub(crate) fn park_card_room(room: bool, memory: Option<[u64; 4]>) {
     // (frame generation on) 798 MB of copies had their second side in the PC's memory, the
     // card's time went from 38 to 113 ms a frame and the game from 14.8 to 6.7 fps (runs
     // f-base and f-room80, 2026-12-01).
-    let target = park_target_less_kept(park_card_target(), crate::shadow::card_room_kept());
+    let mut target = park_target_less_kept(park_card_target(), crate::shadow::card_room_kept());
+    let mut room = room;
+    if adaptive_park() {
+        static LOCAL: Mutex<pressure::GrowthGate> = Mutex::new(pressure::GrowthGate::new());
+        let free = memory.and_then(|[budget, used, ..]| (budget > 0).then(|| budget.saturating_sub(used)));
+        if let Some([budget, ..]) = memory.filter(|[budget, ..]| *budget > 0) {
+            target = target.min(budget.saturating_sub(ADAPTIVE_CARD_FREE));
+        }
+        room &= park_growth_allowed(&LOCAL, free, ADAPTIVE_CARD_FREE, 896 << 20, "local");
+    }
     CARD_ROOM.store(card_may_grow(room, memory, target), Ordering::Relaxed);
     CARD_HEADROOM.store(card_headroom(room, memory, target), Ordering::Relaxed);
     CARD_OVER.store(card_over(memory, target), Ordering::Relaxed);
@@ -1335,7 +1362,7 @@ fn park_limits() -> (Option<u64>, Option<u64>, u64, u64) {
 }
 
 fn refresh_park_shared_room(memory: Option<[u64; 4]>) {
-    let (max_park, keep_free, phys_floor, commit_floor) = park_limits();
+    let (max_park, keep_free, mut phys_floor, commit_floor) = park_limits();
     let parked_bytes = if max_park.is_some() {
         (lock(&PARKED).blocks.iter().flatten().count() + lock(&PARKED_SMALL).blocks.iter().flatten().count()) as u64 * BLOCK
     } else {
@@ -1344,7 +1371,12 @@ fn refresh_park_shared_room(memory: Option<[u64; 4]>) {
     let status = crate::residency::memory_status();
     let phys_free = status.map(|s| s.ullAvailPhys);
     let instant_commit = status.map(|s| s.ullAvailPageFile);
-    let critical = crate::residency::critical_commit();
+    let mut critical = crate::residency::critical_commit();
+    if adaptive_park() {
+        static SHARED: Mutex<pressure::GrowthGate> = Mutex::new(pressure::GrowthGate::new());
+        phys_floor = phys_floor.max(ADAPTIVE_HOST_FREE);
+        critical |= !park_growth_allowed(&SHARED, phys_free, phys_floor, phys_floor.saturating_add(512 << 20), "shared");
+    }
     let headroom = park_shared_headroom(
         memory,
         parked_bytes,
